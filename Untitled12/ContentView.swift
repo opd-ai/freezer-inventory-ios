@@ -9,17 +9,7 @@ import SwiftUI
 
 struct ContentView: View {
     var body: some View {
-        VStack {
-            Image(systemName: "checkmark.seal.fill")
-                .imageScale(.large)
-                .foregroundStyle(.tint)
-                .font(.title)
-                .padding()
-            Text("Untitled12 running.")
-                .font(.title)
-                .padding()
-        }
-        .padding()
+        FreezerHomeView()
     }
 }
 
