@@ -10,6 +10,12 @@ struct FreezerHomeView: View {
     @State private var query = ""
     @State private var showingAdd = false
     @State private var editingItem: FreezerItem?
+    @State private var labelRequest: LabelRequest?
+    @State private var showingBackup = false
+    @State private var showingReminders = false
+    @State private var showingSpots = false
+    @State private var showingReview = false
+    @State private var actionPulse = 0
 
     private var searched: [FreezerItem] { store.search(query) }
 
@@ -25,7 +31,41 @@ struct FreezerHomeView: View {
             .background(Color(.systemGroupedBackground))
             .navigationTitle("Freezer")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            showingReview = true
+                        } label: {
+                            Label("Month in review", systemImage: "chart.bar.xaxis")
+                        }
+                        Button {
+                            showingSpots = true
+                        } label: {
+                            Label("Freezer spots", systemImage: "tray.2")
+                        }
+                        Button {
+                            showingReminders = true
+                        } label: {
+                            Label("Reminders", systemImage: "bell.badge")
+                        }
+                        if !store.inventory.items.isEmpty {
+                            Button {
+                                labelRequest = LabelRequest(items: store.lastSessionItems)
+                            } label: {
+                                Label("Label all new items", systemImage: "tag")
+                            }
+                        }
+                        Button {
+                            showingBackup = true
+                        } label: {
+                            Label("Back up & restore", systemImage: "externaldrive")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.title3)
+                    }
+                    .accessibilityLabel("More actions")
+
                     Button {
                         showingAdd = true
                     } label: {
@@ -41,6 +81,28 @@ struct FreezerHomeView: View {
             }
             .sheet(item: $editingItem) { item in
                 ItemDetailView(store: store, item: item)
+            }
+            .sheet(item: $labelRequest) { request in
+                LabelSheetView(items: request.items)
+            }
+            .sheet(isPresented: $showingBackup) {
+                BackupSheet(store: store)
+            }
+            .sheet(isPresented: $showingReminders) {
+                ReminderSettingsView(store: store)
+            }
+            .sheet(isPresented: $showingSpots) {
+                FreezerSpotsView(store: store)
+            }
+            .sheet(isPresented: $showingReview) {
+                MonthInReviewView(store: store)
+            }
+            .task {
+                store.clearPassedReminders()
+                await ReminderCenter.shared.reconcile(items: store.useNextOrder)
+            }
+            .onChange(of: store.inventory.items) { _, _ in
+                Task { await ReminderCenter.shared.reconcile(items: store.useNextOrder) }
             }
         }
         .tint(.teal)
@@ -60,7 +122,7 @@ struct FreezerHomeView: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .searchable(text: $query, prompt: "Search meals…")
-        .sensoryFeedback(.success, trigger: store.inventory.items.count)
+        .sensoryFeedback(.success, trigger: [store.inventory.items.count, actionPulse])
     }
 
     private var useNextSection: some View {
@@ -105,6 +167,8 @@ struct FreezerHomeView: View {
             editingItem = item
         } label: {
             HStack(spacing: 12) {
+                DishPhotoThumbnail(fileName: item.photoFileName)
+
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.name.isEmpty ? "Unnamed dish" : item.name)
                         .font(.headline)
@@ -112,8 +176,20 @@ struct FreezerHomeView: View {
                     Text("\(item.location) · \(item.portions) portion\(item.portions == 1 ? "" : "s") · Frozen \(item.dateFrozen.formatted(.dateTime.day().month(.abbreviated)))")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    if let noteLine = item.noteFirstLine {
+                        Text(noteLine)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer()
+                if item.reminderDate != nil {
+                    Image(systemName: "bell.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.teal)
+                        .accessibilityLabel("Reminder set")
+                }
                 if isOldest {
                     Text("Oldest")
                         .font(.caption.weight(.semibold))
@@ -128,6 +204,75 @@ struct FreezerHomeView: View {
             }
             .padding(.vertical, 2)
         }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button {
+                makeLabel(for: item)
+            } label: {
+                Label("Label", systemImage: "tag")
+            }
+            .tint(.gray)
+
+            Button {
+                takeAllPortions(from: item)
+            } label: {
+                Label("Take all", systemImage: "square.stack.3d.up.slash")
+            }
+            .tint(.orange)
+
+            Button {
+                takeOnePortion(from: item)
+            } label: {
+                Label("Take 1", systemImage: "hand.point.up.left")
+            }
+            .tint(.teal)
+        }
+        .contextMenu {
+            Button {
+                takeOnePortion(from: item)
+            } label: {
+                Label("Take 1 portion", systemImage: "hand.point.up.left")
+            }
+
+            Button {
+                takeAllPortions(from: item)
+            } label: {
+                Label("Take all", systemImage: "square.stack.3d.up.slash")
+            }
+
+            Button {
+                makeLabel(for: item)
+            } label: {
+                Label("Make a label", systemImage: "tag")
+            }
+        }
+    }
+
+    // MARK: - Row actions
+
+    @MainActor
+    private func takeOnePortion(from item: FreezerItem) {
+        take(from: item, count: 1)
+    }
+
+    @MainActor
+    private func takeAllPortions(from item: FreezerItem) {
+        guard let live = store.item(with: item.id), live.portions > 0 else { return }
+        take(from: live, count: live.portions)
+    }
+
+    /// Drops the count in place, removes the dish once the last portion has
+    /// gone and keeps the phone's notification in step with it.
+    @MainActor
+    private func take(from item: FreezerItem, count: Int) {
+        let removed = store.takePortions(from: item, count: count)
+        if removed {
+            ReminderCenter.shared.cancelMealReminder(for: item.id)
+        }
+        actionPulse += 1
+    }
+
+    private func makeLabel(for item: FreezerItem) {
+        labelRequest = LabelRequest(items: [store.item(with: item.id) ?? item])
     }
 
     // MARK: - Empty state
